@@ -48,14 +48,14 @@ sudo bash vps_ssh_interactive.sh -p 2333 -k 'https://github.com/你的用户名.
 
 ## 脚本做了什么
 
-- 修改前**自动备份**原配置：`/etc/ssh/sshd_config.bak.20260222-120000`
-- 将 SSH 端口改为指定值
-- 强制密钥认证，禁用密码登录
-- 覆盖 `authorized_keys`（仅保留你指定的公钥）
-- 自动放行防火墙端口（UFW / firewalld）
-- 如 SELinux 为 Enforcing，自动配置端口策略
-- **配置校验**：重启前校验新配置有效性，**失败自动回滚**
-- 优先 `reload` 保持现有连接，失败才 `restart`
+- 修改前**自动备份**原配置：`/etc/ssh/sshd_config.bak.20260222-120000`；同時備份 `authorized_keys`（若存在）
+- 將 SSH 埠改為指定值
+- 強制密鑰認證，停用密碼登入
+- 覆寫 `authorized_keys`（僅保留你指定的公鑰）
+- 自動放行防火牆埠（UFW / firewalld）
+- 如 SELinux 為 Enforcing，自動配置埠策略
+- **配置校驗**：重啟前校驗新配置有效性，**失敗自動完整回滾**（還原 `sshd_config`，且有舊值時還原 `authorized_keys`、無舊值時刪除新檔）
+- 偏好 `reload` 保持現有連線，失敗才 `restart`
 
 ## 常用场景
 
@@ -99,18 +99,20 @@ sudo bash vps_ssh_interactive.sh -p 2333 -k "$PUB_KEY" -n
 ssh -p 2333 user@服务器IP
 ```
 
-## 回滚
+## 回滾
 
-脚本会在修改前自动备份原配置。如果出问题：
+腳本會在修改前自動備份原配置與 `authorized_keys`。如果出問題：
 
 ```bash
-# 查看所有备份
+# 查看所有備份
 ls /etc/ssh/sshd_config.bak.*
 
-# 恢复指定备份
+# 還原指定備份（含 authorized_keys）
 sudo cp /etc/ssh/sshd_config.bak.20260101-120000 /etc/ssh/sshd_config
 sudo systemctl restart sshd
 ```
+
+若 `authorized_keys` 曾被改過，腳本也會在同一時刻備份（`authorized_keys.bak.YYYYMMDD-HHMMSS`），回滾時一併還原；若原先不存在，校驗失敗會自動刪除本次寫入的新檔。請見腳本中 `sshd -t` 失敗的回滾段。
 
 ## 环境要求
 
@@ -121,6 +123,7 @@ sudo systemctl restart sshd
 
 ## 注意事项
 
-- 脚本会**覆盖** `authorized_keys`，旧密钥会被清除
+- **公鑰來源與誠信校驗**：腳本會在寫入 `authorized_keys` 前先用 `ssh-keygen -l -f` 解析驗證。URL 模式下，若 curl 回來的不是合法 SSH 公鑰（例如 404 頁面、劫持響應、空檔案），腳本會直接報錯並中斷，不會寫入 `authorized_keys`。
+- **目標用戶校驗**：若 `-u` 指定的使用者不存在，腳本會直接報錯中斷，不會在根目錄誤建 `/.ssh`。
 - 云服务器需在安全组中放行新端口（TCP）
 - 执行后务必新开终端测试，**不要关闭当前会话**，以防配置出问题时无法恢复

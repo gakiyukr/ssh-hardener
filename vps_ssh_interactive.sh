@@ -31,6 +31,37 @@ warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err() { echo -e "\033[1;31m[ERR ]\033[0m $*" >&2; }
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
+# 校验一段内容是否为合法的 SSH 公钥列表：每行须以受支持的算法开头且能解析指纹
+# 仅做格式校验（ssh-keygen 解析），不校验密钥强度
+validate_authorized_keys() {
+  local content="$1"
+  local tmp
+  tmp="$(mktemp)"
+  if ! printf '%s\n' "$content" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  # 拒绝空行或非公钥行：每行必须以 ssh- 开头
+  if grep -qE '^[[:space:]]*$' "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  if ! awk 'NF && $0 !~ /^ssh-/ { exit 1 }' "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  # 实际做 ssh-keygen 解析（不带 -y，仅校验格式可读）
+  : > /dev/tty 2>/dev/null || true
+  if command_exists ssh-keygen; then
+    if ! ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then
+      rm -f "$tmp"
+      return 1
+    fi
+  fi
+  rm -f "$tmp"
+  return 0
+}
+
 # 显示帮助信息
 show_help() {
   cat << 'EOF'
@@ -223,8 +254,10 @@ if $INTERACTIVE_MODE && [[ -z "$AUTH_KEYS_INPUT" ]]; then
         fi
       done
       
-      # 去除末尾空行
-      AUTH_KEYS_CONTENT="$(echo "$AUTH_KEYS_CONTENT" | sed -e :a -e '/^\s*$/d;N;ba')"
+      # 去除末尾空行：用 while 循環去尾
+      while [[ "$AUTH_KEYS_CONTENT" == *$'\n' ]]; do
+        AUTH_KEYS_CONTENT="${AUTH_KEYS_CONTENT%$'\n'}"
+      done
       ;;
     *)
       err "无效选择"
@@ -252,11 +285,19 @@ else
   else
     err "无法识别的公钥格式：必须以 ssh- 开头或 https:// 开头的 URL"
     exit 1
+  fi
 fi
 
 # 验证是否获取到公钥
 if [[ -z "$AUTH_KEYS_CONTENT" ]]; then
   err "没有获取到有效的公钥"
+  exit 1
+fi
+
+# 校验公钥内容：每行只能是 SSH 公钥，且必须能被 ssh-keygen 解析
+# URL 模式下，curl 回来不是公钥也会被这里挡下（例如 404 页、劫持响应）
+if ! validate_authorized_keys "$AUTH_KEYS_CONTENT"; then
+  err "公钥内容无效：未通过格式校验。每行必须为以 ssh- 开头的合法 SSH 公钥。"
   exit 1
 fi
 
@@ -325,14 +366,32 @@ else
   TARGET_USER="${SUDO_USER:-root}"
 fi
 
+# 校验目标用户存在，避免在根目录误建 /.ssh
+if ! getent passwd "$TARGET_USER" >/dev/null 2>&1; then
+  err "目标用户不存在：$TARGET_USER"
+  exit 1
+fi
+
 if [[ "$TARGET_USER" == "root" ]]; then
   TARGET_HOME="/root"
 else
   TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 fi
 
+if [[ -z "$TARGET_HOME" ]]; then
+  err "无法确定用户 $TARGET_USER 的主目录"
+  exit 1
+fi
+
 SSH_DIR="$TARGET_HOME/.ssh"
 AUTH_KEYS="$SSH_DIR/authorized_keys"
+AUTH_KEYS_BAK="${AUTH_KEYS}.bak.${BACKUP_SUFFIX}"
+
+# 写入公钥前先备份原 authorized_keys（若存在）
+if [[ -f "$AUTH_KEYS" ]]; then
+  cp -a "$AUTH_KEYS" "$AUTH_KEYS_BAK"
+  log "已创建 authorized_keys 备份：$AUTH_KEYS_BAK"
+fi
 
 # 写入公钥
 install -d -m 700 "$SSH_DIR"
@@ -407,8 +466,16 @@ fi
 
 if command_exists sshd; then
   if ! sshd -t -f "$SSHD_CONFIG"; then
-    err "sshd 配置校验失败，正在回滚。"
+    err "sshd 配置校验失败，正在完整回滚。"
     cp -a "${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}" "$SSHD_CONFIG"
+    # authorized_keys 若曾有旧值则还原；若原先不存在则删除新文件
+    if [[ -f "$AUTH_KEYS_BAK" ]]; then
+      cp -a "$AUTH_KEYS_BAK" "$AUTH_KEYS"
+      log "已回滚 authorized_keys：$AUTH_KEYS"
+    else
+      rm -f "$AUTH_KEYS"
+      log "已回滚：移除本次写入的 authorized_keys"
+    fi
     exit 1
   fi
 else
