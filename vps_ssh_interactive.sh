@@ -717,7 +717,20 @@ fi
 echo
 log "========== 完成 =========="
 log "请在新终端测试："
-log "  ssh -p ${TARGET_PORT} ${TARGET_USER}@<服务器IP>"
+if [[ -n "$TARGET_PORT" ]]; then
+  log "  ssh -p ${TARGET_PORT} ${TARGET_USER}@<服务器IP>"
+else
+  log "  ssh ${TARGET_USER}@<服务器IP>"
+fi
+# 回滚必须同时还原主档与 drop-in：只还原主档时，first-wins 的 drop-in 仍会覆盖配置
 log "如需回滚（当前会话内）："
-log "  cp -a ${SSHD_CONFIG}.bak.${BACKUP_SUFFIX} ${SSHD_CONFIG} && systemctl restart ${SSH_SERVICE}"
-log "如果使用云安全组，请确保 ${TARGET_PORT}/tcp 已放行。"
+log "  cp -a ${SSHD_CONFIG}.bak.${BACKUP_SUFFIX} ${SSHD_CONFIG}"
+if use_dropin; then
+  if [[ -f "$DROPIN_BAK" ]]; then
+    log "  cp -a ${DROPIN_BAK} ${DROPIN_FILE}"
+  else
+    log "  rm -f ${DROPIN_FILE}"
+  fi
+fi
+log "  systemctl reload ${SSH_SERVICE}"
+log "如果使用云安全组，请确保 ${TARGET_PORT:-$CURRENT_PORT}/tcp 已放行。"
