@@ -12,11 +12,12 @@
 # 参数说明：
 #   -p, --port <端口>        指定 SSH 端口；省略则保持现有端口不变
 #   -k, --key <公钥或URL>    指定公钥来源，可重复指定（ssh-/ecdsa-/sk- 公钥或 https:// 链接）
-#   -u, --user <用户名>      指定目标用户（默认: root 或 SUDO_USER）
+#   -u, --user <用户名>      指定目标用户（默认: root）
 #   -n, --non-interactive    跳过确认，直接执行
 #   -a, --append             追加模式：保留现有 authorized_keys，不覆盖
-#   -K, --keys-only          只更新 authorized_keys，不修改 SSH 服务配置
-#       --harden             额外加固：root 登录限制、认证尝试次数、超时等
+#       --sshd               修改 sshd 配置；默认只写公钥
+#   -K, --keys-only          只更新 authorized_keys（默认行为）
+#       --harden             修改配置并额外加固：认证尝试次数、登录超时、闲置断线等
 #   -h, --help              显示此帮助信息
 #
 # 示例：
@@ -89,35 +90,39 @@ SSH 加固脚本 - 交互版 + 参数版
 选项：
   -p, --port <端口>        指定 SSH 端口；省略则保持现有端口
   -k, --key <公钥或URL>    指定公钥来源，可重复指定（ssh-/ecdsa-/sk- 公钥或 https:// 链接）
-  -u, --user <用户名>      指定目标用户（默认: root 或 SUDO_USER）
+  -u, --user <用户名>      指定目标用户（默认: root）
   -n, --non-interactive    跳过确认，直接执行（需要配合 -k）
   -a, --append             追加模式：保留现有 authorized_keys，只补入新公钥
-  -K, --keys-only          只更新 authorized_keys，不修改 SSH 服务配置
-      --harden             额外加固：root 登录限制、认证尝试次数、超时等
+      --sshd               修改 sshd 配置；默认只写公钥
+  -K, --keys-only          只更新 authorized_keys（默认行为）
+      --harden             修改配置并额外加固：认证尝试次数、登录超时、闲置断线等
   -h, --help              显示此帮助信息
 
 示例：
   # 交互模式
   sudo bash vps_ssh_interactive.sh
 
-  # 改端口 + 从 GitHub 获取公钥
-  sudo bash vps_ssh_interactive.sh --port 2333 --key 'https://github.com/username.keys'
+  # 默认：只写公钥，不改任何 SSH 配置
+  sudo bash vps_ssh_interactive.sh -k 'ssh-ed25519 AAAA...'
 
-  # 多来源（-k 可重复）
+  # 追加公钥
+  sudo bash vps_ssh_interactive.sh -a -k 'https://github.com/username.keys' -n
+
+  # 修改基础 SSH 配置（不改端口）
+  sudo bash vps_ssh_interactive.sh --sshd -k 'ssh-ed25519 AAAA...' -n
+
+  # 改端口（隐含 --sshd）
+  sudo bash vps_ssh_interactive.sh -p 2333 --key 'https://github.com/username.keys' -n
+
+  # 多来源 + 改端口
   sudo bash vps_ssh_interactive.sh -p 2333 \
     -k 'https://github.com/gakiyukr.keys' \
     -k 'https://sshid.io/gakiyukr' -n
 
-  # 只换 key，不改端口（省略 -p）
-  sudo bash vps_ssh_interactive.sh -k 'ssh-ed25519 AAAA...' -n
-
-  # 只追加公钥，完全不碰 SSH 服务配置
-  sudo bash vps_ssh_interactive.sh -K -a -k 'https://github.com/username.keys' -n
-
-  # 额外加固（配合改端口）
+  # 额外加固（隐含 --sshd）
   sudo bash vps_ssh_interactive.sh -p 2333 -k 'ssh-ed25519 AAAA...' --harden -n
 
-  # 指定目标用户
+  # 指定目标用户（默认只写该用户的公钥）
   sudo bash vps_ssh_interactive.sh -k 'ssh-rsa AAAA...' -u myuser -n
 EOF
 }
@@ -129,6 +134,7 @@ TARGET_USER_OVERRIDE=""
 INTERACTIVE_MODE=true
 APPEND_MODE=false
 KEYS_ONLY=false
+CONFIGURE_SSHD=false
 HARDEN=false
 
 # 解析命令行参数
@@ -137,6 +143,7 @@ while [[ $# -gt 0 ]]; do
     -p|--port)
       [[ $# -ge 2 ]] || { err "缺少 --port 的参数"; exit 1; }
       TARGET_PORT="$2"
+      CONFIGURE_SSHD=true
       shift 2
       ;;
     -k|--key)
@@ -161,8 +168,13 @@ while [[ $# -gt 0 ]]; do
       KEYS_ONLY=true
       shift
       ;;
+    --sshd)
+      CONFIGURE_SSHD=true
+      shift
+      ;;
     --harden)
       HARDEN=true
+      CONFIGURE_SSHD=true
       shift
       ;;
     -h|--help)
@@ -176,6 +188,15 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# 默认只写公钥；--sshd、--harden 或 -p 才修改 SSH 配置
+if $KEYS_ONLY && $CONFIGURE_SSHD; then
+  err "-K/--keys-only 不能与 --sshd、--harden 或 --port 同时使用"
+  exit 1
+fi
+if ! $CONFIGURE_SSHD; then
+  KEYS_ONLY=true
+fi
 
 # 必须以 root 运行
 if [[ $EUID -ne 0 ]]; then
@@ -376,97 +397,8 @@ else
   fi
 fi
 
-# ============================================
-# 执行配置修改
-# ============================================
-
-if ! $KEYS_ONLY; then
-  # 先备份配置
-  cp -a "$SSHD_CONFIG" "${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
-  log "已创建备份：${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
-
-  # 有 Include sshd_config.d 时写 drop-in（first-wins，00- 最先载入）；
-  # 否则在主档第一个 Match 之前插入标记块
-  use_dropin() {
-    [[ -d "$DROPIN_DIR" ]] && grep -qiE "^[[:space:]]*Include[[:space:]]+.*sshd_config\.d" "$SSHD_CONFIG"
-  }
-
-  # Port 允许重复出现，旧行必须注掉，否则会同时监听多个端口
-  comment_global_ports() {
-    sed -ri 's/^[[:space:]]*Port[[:space:]].*/# &/I' "$SSHD_CONFIG"
-  }
-
-  write_inline_block() {
-    local config="$1"
-    local block="$2"
-    local first_match
-    local tmp
-    sed -i "/^${INLINE_BEGIN}$/,/^${INLINE_END}$/d" "$config"
-    first_match="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$config" | head -n1 | cut -d: -f1 || true)"
-    tmp="$(mktemp)"
-    if [[ -n "$first_match" ]]; then
-      head -n $((first_match - 1)) "$config" > "$tmp"
-      printf '%s\n' "$block" >> "$tmp"
-      tail -n +"$first_match" "$config" >> "$tmp"
-    else
-      cat "$config" > "$tmp"
-      printf '%s\n' "$block" >> "$tmp"
-    fi
-    cat "$tmp" > "$config"
-    rm -f "$tmp"
-  }
-
-  build_block() {
-    printf '%s\n' "$INLINE_BEGIN"
-    if [[ -n "$TARGET_PORT" ]]; then
-      printf 'Port %s\n' "$TARGET_PORT"
-    fi
-    printf 'PubkeyAuthentication yes\n'
-    printf 'PasswordAuthentication no\n'
-    printf 'KbdInteractiveAuthentication no\n'
-    grep -qiE '^[[:space:]]*UsePAM[[:space:]]' "$SSHD_CONFIG" || printf 'UsePAM yes\n'
-    grep -qiE '^[[:space:]]*AuthorizedKeysFile[[:space:]]' "$SSHD_CONFIG" || printf 'AuthorizedKeysFile .ssh/authorized_keys\n'
-    if $HARDEN; then
-      printf 'PermitRootLogin prohibit-password\n'
-      printf 'MaxAuthTries 3\n'
-      printf 'LoginGraceTime 30\n'
-      printf 'PermitEmptyPasswords no\n'
-      printf 'X11Forwarding no\n'
-      printf 'ClientAliveInterval 300\n'
-      printf 'ClientAliveCountMax 2\n'
-    fi
-    printf '%s\n' "$INLINE_END"
-  }
-
-  SSHD_BLOCK="$(build_block)"
-
-  if [[ -n "$TARGET_PORT" ]]; then
-    comment_global_ports
-  fi
-
-  if use_dropin; then
-    if [[ -f "$DROPIN_FILE" ]]; then
-      cp -a "$DROPIN_FILE" "$DROPIN_BAK"
-      log "已备份 drop-in：$DROPIN_BAK"
-    fi
-    printf '%s\n' "$SSHD_BLOCK" > "$DROPIN_FILE"
-    chmod 644 "$DROPIN_FILE"
-    if command_exists restorecon; then
-      restorecon "$DROPIN_FILE" 2>/dev/null || true
-    fi
-    log "已写入 drop-in：$DROPIN_FILE"
-  else
-    write_inline_block "$SSHD_CONFIG" "$SSHD_BLOCK"
-    log "已插入配置块：$SSHD_CONFIG（第一个 Match 之前）"
-  fi
-fi
-
-# 确定目标用户和主目录
-if [[ -n "$TARGET_USER_OVERRIDE" ]]; then
-  TARGET_USER="$TARGET_USER_OVERRIDE"
-else
-  TARGET_USER="${SUDO_USER:-root}"
-fi
+# 默认写入 root；需要其他用户时用 -u 明确指定
+TARGET_USER="${TARGET_USER_OVERRIDE:-root}"
 
 # 校验目标用户存在，避免在根目录误建 /.ssh
 if ! getent passwd "$TARGET_USER" >/dev/null 2>&1; then
@@ -523,6 +455,91 @@ if $KEYS_ONLY; then
   log "========== 完成（仅更新公钥）=========="
   log "authorized_keys：$AUTH_KEYS"
   exit 0
+fi
+
+# ============================================
+# 执行配置修改
+# ============================================
+
+# 公钥已写入并校验通过，此时才修改 sshd 配置；失败回滚不会留下无密钥的登录方式
+if ! $KEYS_ONLY; then
+  # 先备份配置
+  cp -a "$SSHD_CONFIG" "${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
+  log "已创建备份：${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
+
+  # 有 Include sshd_config.d 时写 drop-in（first-wins，00- 最先载入）；
+  # 否则在主档第一个 Match 之前插入标记块
+  use_dropin() {
+    [[ -d "$DROPIN_DIR" ]] && grep -qiE "^[[:space:]]*Include[[:space:]]+.*sshd_config\.d" "$SSHD_CONFIG"
+  }
+
+  # Port 允许重复出现，旧行必须注掉，否则会同时监听多个端口
+  comment_global_ports() {
+    sed -ri 's/^[[:space:]]*Port[[:space:]].*/# &/I' "$SSHD_CONFIG"
+  }
+
+  write_inline_block() {
+    local config="$1"
+    local block="$2"
+    local first_match
+    local tmp
+    sed -i "/^${INLINE_BEGIN}$/,/^${INLINE_END}$/d" "$config"
+    first_match="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$config" | head -n1 | cut -d: -f1 || true)"
+    tmp="$(mktemp)"
+    if [[ -n "$first_match" ]]; then
+      head -n $((first_match - 1)) "$config" > "$tmp"
+      printf '%s\n' "$block" >> "$tmp"
+      tail -n +"$first_match" "$config" >> "$tmp"
+    else
+      cat "$config" > "$tmp"
+      printf '%s\n' "$block" >> "$tmp"
+    fi
+    cat "$tmp" > "$config"
+    rm -f "$tmp"
+  }
+
+  build_block() {
+    printf '%s\n' "$INLINE_BEGIN"
+    if [[ -n "$TARGET_PORT" ]]; then
+      printf 'Port %s\n' "$TARGET_PORT"
+    fi
+    printf 'PubkeyAuthentication yes\n'
+    if [[ "$TARGET_USER" == "root" ]]; then
+      printf 'PermitRootLogin prohibit-password\n'
+    fi
+    grep -qiE '^[[:space:]]*UsePAM[[:space:]]' "$SSHD_CONFIG" || printf 'UsePAM yes\n'
+    grep -qiE '^[[:space:]]*AuthorizedKeysFile[[:space:]]' "$SSHD_CONFIG" || printf 'AuthorizedKeysFile .ssh/authorized_keys\n'
+    if $HARDEN; then
+      printf 'MaxAuthTries 5\n'
+      printf 'LoginGraceTime 30\n'
+      printf 'PermitEmptyPasswords no\n'
+      printf 'ClientAliveInterval 600\n'
+      printf 'ClientAliveCountMax 5\n'
+    fi
+    printf '%s\n' "$INLINE_END"
+  }
+
+  SSHD_BLOCK="$(build_block)"
+
+  if [[ -n "$TARGET_PORT" ]]; then
+    comment_global_ports
+  fi
+
+  if use_dropin; then
+    if [[ -f "$DROPIN_FILE" ]]; then
+      cp -a "$DROPIN_FILE" "$DROPIN_BAK"
+      log "已备份 drop-in：$DROPIN_BAK"
+    fi
+    printf '%s\n' "$SSHD_BLOCK" > "$DROPIN_FILE"
+    chmod 644 "$DROPIN_FILE"
+    if command_exists restorecon; then
+      restorecon "$DROPIN_FILE" 2>/dev/null || true
+    fi
+    log "已写入 drop-in：$DROPIN_FILE"
+  else
+    write_inline_block "$SSHD_CONFIG" "$SSHD_BLOCK"
+    log "已插入配置块：$SSHD_CONFIG（第一个 Match 之前）"
+  fi
 fi
 
 # ============================================
@@ -636,6 +653,7 @@ log "SSH 服务已重载/重启。"
 verify_effective() {
   local out
   local rc=0
+  local prl
   if ! command_exists sshd; then
     warn "未找到 sshd，跳过生效值校验。"
     return 0
@@ -660,14 +678,8 @@ verify_effective() {
       rc=1
     fi
   }
-  check_eff passwordauthentication no
   check_eff pubkeyauthentication yes
-  check_eff kbdinteractiveauthentication no
-  if [[ -n "$TARGET_PORT" ]]; then
-    check_eff port "$TARGET_PORT"
-  fi
-  if $HARDEN; then
-    local prl
+  if [[ "$TARGET_USER" == "root" ]]; then
     prl="$(printf '%s\n' "$out" | awk '$1=="permitrootlogin" { print $2; exit }')"
     if [[ "$prl" == "prohibit-password" || "$prl" == "without-password" ]]; then
       log "生效值：permitrootlogin $prl"
@@ -675,7 +687,14 @@ verify_effective() {
       warn "生效值不符：permitrootlogin=$prl（期望 prohibit-password）"
       rc=1
     fi
-    check_eff maxauthtries 3
+  fi
+  if [[ -n "$TARGET_PORT" ]]; then
+    check_eff port "$TARGET_PORT"
+  fi
+  if $HARDEN; then
+    check_eff maxauthtries 5
+    check_eff clientaliveinterval 600
+    check_eff clientalivecountmax 5
   fi
   return "$rc"
 }

@@ -23,13 +23,16 @@ sudo bash vps_ssh_interactive.sh -p 2333 \
 sudo bash vps_ssh_interactive.sh -p 2333 -a \
   -k 'https://sshid.io/gakiyukr/ED25519' -n
 
-# 只换 key，不改端口（省略 -p）
+# 默认：只写公钥，不改任何 SSH 配置
 sudo bash vps_ssh_interactive.sh -k 'ssh-ed25519 AAAA...'
 
-# 只追加公钥，完全不碰 SSH 服务配置
-sudo bash vps_ssh_interactive.sh -K -a -k 'https://github.com/你的用户名.keys' -n
+# 只追加公钥
+sudo bash vps_ssh_interactive.sh -a -k 'https://github.com/你的用户名.keys' -n
 
-# 改端口并额外加固
+# 修改基础 SSH 配置（不改端口）
+sudo bash vps_ssh_interactive.sh --sshd -k 'https://github.com/你的用户名.keys' -n
+
+# 改端口并额外加固（都隐含 --sshd）
 sudo bash vps_ssh_interactive.sh -p 2333 -k 'https://github.com/你的用户名.keys' --harden -n
 
 # 自动化模式（跳过确认）
@@ -40,13 +43,14 @@ sudo bash vps_ssh_interactive.sh -p 2333 -k 'https://github.com/你的用户名.
 
 | 参数                | 简写 | 说明                                       |
 | ------------------- | ---- | ------------------------------------------ |
-| `--port`            | `-p` | SSH 端口，1-65535；省略则保持现有端口      |
+| `--port`            | `-p` | SSH 端口，1-65535；省略则保持现有端口；隐含 `--sshd` |
 | `--key`             | `-k` | 公钥来源，可重复指定；支持 HTTPS URL 或 SSH 公钥字符串 |
-| `--user`            | `-u` | 目标用户，默认 root 或当前 sudo 用户       |
+| `--user`            | `-u` | 目标用户，默认 root                        |
 | `--non-interactive` | `-n` | 跳过确认，直接执行                         |
 | `--append`          | `-a` | 追加模式：保留现有 authorized_keys，只补入新公钥 |
-| `--keys-only`       | `-K` | 只更新 authorized_keys，不修改 SSH 服务配置 |
-| `--harden`          |      | 额外加固：root 登录限制、认证尝试次数、登录超时等 |
+| `--sshd`            |      | 修改 sshd 配置；默认只写公钥 |
+| `--keys-only`       | `-K` | 只更新 authorized_keys（默认行为） |
+| `--harden`          |      | 修改配置并额外加固：认证尝试次数、登录超时、闲置断线等 |
 | `--help`            | `-h` | 显示帮助                                   |
 
 ## `-k` 支持 URL、公钥字符串，且可重复
@@ -78,10 +82,12 @@ sudo bash vps_ssh_interactive.sh -p 2333 -k 'https://github.com/你的用户名.
 
 ## 脚本做了什么
 
+- **默认只写公钥**，不修改任何 SSH 配置；要改配置需带 `--sshd`、`--harden` 或 `-p`
 - 修改前**自动备份** `sshd_config` 与 `authorized_keys`（若存在）；写 drop-in 时也备份旧文件
 - **端口可选**：给 `-p` 才改；省略则保持现有端口。交互模式下直接回车同样保持不变
-- 强制密钥认证、停用密码与交互式认证；`--harden` 追加 root 登录限制、认证尝试次数、登录超时等
-- 写入 `authorized_keys`：默认覆写（仅保留所有 `-k` 指定的公钥，去重后写入）；加 `-a` 则追加，保留原有内容并整行去重；`-K` 只做这一步
+- 修改配置时确保公钥认证可用；目标用户是 root 时才限制 root 密码登录（`PermitRootLogin prohibit-password`），不改全局 `PasswordAuthentication` / `KbdInteractiveAuthentication`；`--harden` 追加认证尝试次数、登录超时、闲置断线等
+- 写入 `authorized_keys`：默认覆写（仅保留所有 `-k` 指定的公钥，去重后写入）；加 `-a` 则追加，保留原有内容并整行去重
+- **执行顺序**：先校验目标用户、写入并校验公钥，再修改 sshd 配置；用户不存在或公钥无效时不会留下半套配置
 - 自动放行防火墙端口（UFW / firewalld）与 SELinux 端口策略，仅在改端口时
 - **配置写入策略**：主档含 `Include sshd_config.d` 时写 `00-ssh-hardener.conf`（先出现者生效，00- 最先载入）；否则在主档第一个 `Match` 之前插入标记块。旧 `Port` 行会被注释，避免同时监听多个端口
 - **配置校验**：`sshd -t` 失败自动回滚（主档与 drop-in）；重载后再用 `sshd -T` 核对实际生效值
@@ -91,9 +97,9 @@ sudo bash vps_ssh_interactive.sh -p 2333 -k 'https://github.com/你的用户名.
 
 | 需求 | 做法 |
 |---|---|
-| 改端口 | `-p 2333`；交互模式下输入端口 |
-| 不改端口 | 省略 `-p`；交互模式直接回车 |
-| 只换 key | 加 `-K`，端口与 sshd 配置完全不碰 |
+| 改端口 | `-p 2333`（隐含 `--sshd`）；交互模式下输入端口 |
+| 改配置但不改端口 | `--sshd`；交互模式直接回车 |
+| 只换 key | 默认行为，什么都不用加 |
 
 OpenSSH 的 `Port` 可以出现多次，多行会同时监听多个端口。因此改端口时脚本会先注释主档中所有全局 `Port` 行，再写入新值；不改端口时不碰任何 `Port` 行。
 
@@ -182,10 +188,12 @@ sudo cp /etc/ssh/sshd_config.d/00-ssh-hardener.conf.bak.20260101-120000 /etc/ssh
 
 - **公鑰來源與格式校驗**：每個來源取得後先剝離註解行與空行、去重，再逐行交給 `ssh-keygen -l -f` 解析；`ssh-`、`ecdsa-`、`sk-` 系列都支持。任一來源拉取失敗、或任一行的內容不是可解析的公鑰（例如 404 頁面、劫持響應、HTML），腳本都會報錯中斷，不會寫入 `authorized_keys`。
 - **追加模式去重**：`-a` 以完整行比對，完全相同的行不會重複寫入；同一把金鑰若註解或選項不同，仍會各寫一行（SSH 會逐一嘗試，行為不受影響）。
-- **`-K` 只写公钥**：不修改 `sshd_config`、防火墙、SELinux，也不重载服务；此时 `--port` 会被忽略并给出警告。
-- **`--harden` 追加项**：`PermitRootLogin prohibit-password`、`MaxAuthTries 3`、`LoginGraceTime 30`、`PermitEmptyPasswords no`、`X11Forwarding no`、`ClientAliveInterval 300`、`ClientAliveCountMax 2`。
+- **默认只写公钥**：不修改 `sshd_config`、防火墙、SELinux，也不重载服务；改配置需带 `--sshd`、`--harden` 或 `-p`。
+- **`-K` 与修改参数互斥**：`-K` 同时与 `--sshd`、`--harden` 或 `--port` 使用会直接报错。
+- **基础写入项**（`--sshd` 时）：`PubkeyAuthentication yes`；目标用户是 root 时额外写 `PermitRootLogin prohibit-password`，`-u` 指定其他用户时不改 root 的设置。`UsePAM` 与 `AuthorizedKeysFile` 仅在未设置时补齐，不改 `PasswordAuthentication` 与 `KbdInteractiveAuthentication`。
+- **`--harden` 追加项**：`MaxAuthTries 5`、`LoginGraceTime 30`、`PermitEmptyPasswords no`、`ClientAliveInterval 600`、`ClientAliveCountMax 5`。
 - **不覆盖已有 UsePAM / AuthorizedKeysFile**：仅在完全未设置时补默认值，不会把 `UsePAM no` 改成 yes。
 - **drop-in 优先级**：有 `Include sshd_config.d` 时写 `00-ssh-hardener.conf`，按字典序最先载入；同目录下字典序更靠前的文件仍可能覆盖，最终以 `sshd -T` 的结果为准。
-- **目標用戶校驗**：若 `-u` 指定的使用者不存在，腳本會直接報錯中斷，不會在根目錄誤建 `/.ssh`。
+- **目標用戶校驗**：若 `-u` 指定的使用者不存在，腳本會直接報錯中斷，不會在根目錄誤建 `/.ssh`；此時尚未寫入任何 sshd 設定。
 - 云服务器需在安全组中放行新端口（TCP）
 - 执行后务必新开终端测试，**不要关闭当前会话**，以防配置出问题时无法恢复
