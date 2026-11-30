@@ -10,15 +10,19 @@
 #   参数模式：sudo bash $0 --port 2333 --key '<SSH公钥或HTTPS链接>' [--non-interactive]
 #
 # 参数说明：
-#   -p, --port <端口>        指定 SSH 端口（默认: 2333）
-#   -k, --key <公钥或URL>    指定公钥（可以是 ssh-rsa/ssh-ed25519 或 https:// 链接）
+#   -p, --port <端口>        指定 SSH 端口；省略则保持现有端口不变
+#   -k, --key <公钥或URL>    指定公钥来源，可重复指定（ssh-/ecdsa-/sk- 公钥或 https:// 链接）
 #   -u, --user <用户名>      指定目标用户（默认: root 或 SUDO_USER）
 #   -n, --non-interactive    跳过确认，直接执行
+#   -a, --append             追加模式：保留现有 authorized_keys，不覆盖
+#   -K, --keys-only          只更新 authorized_keys，不修改 SSH 服务配置
+#       --harden             额外加固：root 登录限制、认证尝试次数、超时等
 #   -h, --help              显示此帮助信息
 #
 # 示例：
 #   sudo bash $0 --port 2333 --key 'https://github.com/username.keys'
-#   sudo bash $0 -p 2333 -k 'ssh-ed25519 AAAA...' -n
+#   sudo bash $0 -k 'ssh-ed25519 AAAA...' -n            # 只换 key，不动端口
+#   sudo bash $0 -K -a -k 'https://github.com/user.keys' -n  # 只追加 key
 
 # Bash 安全模式（暂不启用 -u，因为需要处理可选参数）
 set -eo pipefail
@@ -31,35 +35,47 @@ warn() { echo -e "\033[1;33m[WARN]\033[0m $*"; }
 err() { echo -e "\033[1;31m[ERR ]\033[0m $*" >&2; }
 command_exists() { command -v "$1" >/dev/null 2>&1; }
 
-# 校验一段内容是否为合法的 SSH 公钥列表：每行须以受支持的算法开头且能解析指纹
-# 仅做格式校验（ssh-keygen 解析），不校验密钥强度
+# 取得单一来源的金钥内容：URL 走 curl，其余视为公钥字符串（可含多行）
+fetch_keys() {
+  local src="$1"
+  if [[ "$src" =~ ^https?:// ]]; then
+    curl -fsSL --max-time 30 "$src" | tr -d '\r'
+  else
+    printf '%s\n' "$src"
+  fi
+}
+
+# 移除注释行、空行并去重，避免把 sshid.io 的 "#ssh.id" 元数据写进 authorized_keys
+normalize_keys() {
+  printf '%s\n' "$1" | awk 'NF && $0 !~ /^[[:space:]]*#/' | sort -u
+}
+
+# 校验公钥内容：逐行交给 ssh-keygen 解析，覆盖 ssh-/ecdsa-/sk- 全系列
+# 缺少 ssh-keygen 时退回算法前缀检查，仍允许 ecdsa- 与 sk-
 validate_authorized_keys() {
   local content="$1"
-  local tmp
-  tmp="$(mktemp)"
+  local tmp line bad=0
+  [[ -n "${content//[[:space:]]/}" ]] || return 1
+  tmp="$(mktemp)" || return 1
   if ! printf '%s\n' "$content" > "$tmp"; then
     rm -f "$tmp"
     return 1
   fi
-  # 拒绝空行或非公钥行：每行必须以 ssh- 开头
-  if grep -qE '^[[:space:]]*$' "$tmp"; then
-    rm -f "$tmp"
-    return 1
-  fi
-  if ! awk 'NF && $0 !~ /^ssh-/ { exit 1 }' "$tmp"; then
-    rm -f "$tmp"
-    return 1
-  fi
-  # 实际做 ssh-keygen 解析（不带 -y，仅校验格式可读）
-  : > /dev/tty 2>/dev/null || true
   if command_exists ssh-keygen; then
-    if ! ssh-keygen -l -f "$tmp" >/dev/null 2>&1; then
-      rm -f "$tmp"
-      return 1
-    fi
+    while IFS= read -r line; do
+      [[ -z "${line//[[:space:]]/}" ]] && continue
+      printf '%s\n' "$line" > "${tmp}.one"
+      if ! ssh-keygen -l -f "${tmp}.one" >/dev/null 2>&1; then
+        bad=1
+        break
+      fi
+    done < "$tmp"
+    rm -f "${tmp}.one"
+  elif ! awk 'NF && $0 !~ /^[[:space:]]*(#|ssh-|ecdsa-|sk-)/ { exit 1 }' "$tmp"; then
+    bad=1
   fi
   rm -f "$tmp"
-  return 0
+  return "$bad"
 }
 
 # 显示帮助信息
@@ -71,50 +87,82 @@ SSH 加固脚本 - 交互版 + 参数版
   sudo bash vps_ssh_interactive.sh [选项]
 
 选项：
-  -p, --port <端口>        指定 SSH 端口（默认: 2333）
-  -k, --key <公钥或URL>    指定公钥（可以是 ssh-rsa/ssh-ed25519 等，或 https:// 链接）
+  -p, --port <端口>        指定 SSH 端口；省略则保持现有端口
+  -k, --key <公钥或URL>    指定公钥来源，可重复指定（ssh-/ecdsa-/sk- 公钥或 https:// 链接）
   -u, --user <用户名>      指定目标用户（默认: root 或 SUDO_USER）
-  -n, --non-interactive    跳过确认，直接执行（需要配合 -p 和 -k）
+  -n, --non-interactive    跳过确认，直接执行（需要配合 -k）
+  -a, --append             追加模式：保留现有 authorized_keys，只补入新公钥
+  -K, --keys-only          只更新 authorized_keys，不修改 SSH 服务配置
+      --harden             额外加固：root 登录限制、认证尝试次数、超时等
   -h, --help              显示此帮助信息
 
 示例：
   # 交互模式
   sudo bash vps_ssh_interactive.sh
 
-  # 参数模式（从 GitHub 获取公钥）
+  # 改端口 + 从 GitHub 获取公钥
   sudo bash vps_ssh_interactive.sh --port 2333 --key 'https://github.com/username.keys'
 
-  # 参数模式（直接指定公钥，跳过确认）
-  sudo bash vps_ssh_interactive.sh -p 2333 -k 'ssh-ed25519 AAAA...' -n
+  # 多来源（-k 可重复）
+  sudo bash vps_ssh_interactive.sh -p 2333 \
+    -k 'https://github.com/gakiyukr.keys' \
+    -k 'https://sshid.io/gakiyukr' -n
 
-  # 参数模式（指定目标用户）
-  sudo bash vps_ssh_interactive.sh -p 2333 -k 'ssh-rsa AAAA...' -u myuser -n
+  # 只换 key，不改端口（省略 -p）
+  sudo bash vps_ssh_interactive.sh -k 'ssh-ed25519 AAAA...' -n
+
+  # 只追加公钥，完全不碰 SSH 服务配置
+  sudo bash vps_ssh_interactive.sh -K -a -k 'https://github.com/username.keys' -n
+
+  # 额外加固（配合改端口）
+  sudo bash vps_ssh_interactive.sh -p 2333 -k 'ssh-ed25519 AAAA...' --harden -n
+
+  # 指定目标用户
+  sudo bash vps_ssh_interactive.sh -k 'ssh-rsa AAAA...' -u myuser -n
 EOF
 }
 
 # 初始化参数
 TARGET_PORT=""
-AUTH_KEYS_INPUT=""
+KEY_SOURCES=()
 TARGET_USER_OVERRIDE=""
 INTERACTIVE_MODE=true
+APPEND_MODE=false
+KEYS_ONLY=false
+HARDEN=false
 
 # 解析命令行参数
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -p|--port)
+      [[ $# -ge 2 ]] || { err "缺少 --port 的参数"; exit 1; }
       TARGET_PORT="$2"
       shift 2
       ;;
     -k|--key)
-      AUTH_KEYS_INPUT="$2"
+      [[ $# -ge 2 ]] || { err "缺少 --key 的参数"; exit 1; }
+      KEY_SOURCES+=("$2")
       shift 2
       ;;
     -u|--user)
+      [[ $# -ge 2 ]] || { err "缺少 --user 的参数"; exit 1; }
       TARGET_USER_OVERRIDE="$2"
       shift 2
       ;;
     -n|--non-interactive)
       INTERACTIVE_MODE=false
+      shift
+      ;;
+    -a|--append)
+      APPEND_MODE=true
+      shift
+      ;;
+    -K|--keys-only)
+      KEYS_ONLY=true
+      shift
+      ;;
+    --harden)
+      HARDEN=true
       shift
       ;;
     -h|--help)
@@ -135,22 +183,29 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-# 检查 OpenSSH 服务端配置文件存在
-if [[ ! -f "$SSHD_CONFIG" ]]; then
-  err "找不到 $SSHD_CONFIG，可能尚未安装 OpenSSH 服务端。"
-  exit 1
-fi
-
 # 需要 curl 来拉取远程公钥
 if ! command_exists curl; then
   err "缺少依赖 curl，请先安装。"
   exit 1
 fi
 
-# 确定 SSH 服务名称
-SSH_SERVICE="sshd"
-if command_exists systemctl && systemctl list-unit-files | grep -q "^ssh\.service"; then
-  SSH_SERVICE="ssh"
+SSHD_DIR="$(dirname "$SSHD_CONFIG")"
+DROPIN_DIR="$SSHD_DIR/sshd_config.d"
+DROPIN_FILE="$DROPIN_DIR/00-ssh-hardener.conf"
+DROPIN_BAK="${DROPIN_FILE}.bak.${BACKUP_SUFFIX}"
+INLINE_BEGIN="# BEGIN ssh-hardener"
+INLINE_END="# END ssh-hardener"
+
+# keys-only 只写 authorized_keys，不需要 sshd 配置与服务
+if ! $KEYS_ONLY; then
+  if [[ ! -f "$SSHD_CONFIG" ]]; then
+    err "找不到 $SSHD_CONFIG，可能尚未安装 OpenSSH 服务端。"
+    exit 1
+  fi
+  SSH_SERVICE="sshd"
+  if command_exists systemctl && systemctl list-unit-files | grep -q "^ssh\.service"; then
+    SSH_SERVICE="ssh"
+  fi
 fi
 
 # 从 sshd 解析后的生效配置读取端口
@@ -160,31 +215,41 @@ get_current_port() {
   fi
 }
 
-CURRENT_PORT="$(get_current_port || true)"
-CURRENT_PORT="${CURRENT_PORT:-22}"
-log "当前 SSH 端口：$CURRENT_PORT"
+CURRENT_PORT=""
+if ! $KEYS_ONLY; then
+  CURRENT_PORT="$(get_current_port || true)"
+  CURRENT_PORT="${CURRENT_PORT:-22}"
+  log "当前 SSH 端口：$CURRENT_PORT"
+fi
 
 # ============================================
 # 处理目标端口
 # ============================================
 
-if $INTERACTIVE_MODE && [[ -z "$TARGET_PORT" ]]; then
-  # 交互模式：提示用户输入
-  read -p "请输入目标 SSH 端口 (默认: 2333): " TARGET_PORT_INPUT
-  TARGET_PORT="${TARGET_PORT_INPUT:-2333}"
-elif [[ -z "$TARGET_PORT" ]]; then
-  # 参数模式但未提供端口
-  err "参数模式下必须使用 --port 指定端口"
-  exit 1
+if $KEYS_ONLY; then
+  if [[ -n "$TARGET_PORT" ]]; then
+    warn "--keys-only 下忽略 --port"
+    TARGET_PORT=""
+  fi
+  if $HARDEN; then
+    warn "--keys-only 下忽略 --harden"
+    HARDEN=false
+  fi
+else
+  if $INTERACTIVE_MODE && [[ -z "$TARGET_PORT" ]]; then
+    read -p "请输入目标 SSH 端口（回车保持 ${CURRENT_PORT}）: " TARGET_PORT_INPUT
+    TARGET_PORT="$TARGET_PORT_INPUT"
+  fi
+  if [[ -n "$TARGET_PORT" ]]; then
+    if ! [[ "$TARGET_PORT" =~ ^[0-9]+$ ]] || (( TARGET_PORT < 1 || TARGET_PORT > 65535 )); then
+      err "无效的端口号：$TARGET_PORT"
+      exit 1
+    fi
+    log "将使用端口：$TARGET_PORT"
+  else
+    log "保持现有端口：$CURRENT_PORT"
+  fi
 fi
-
-# 验证端口号有效性
-if ! [[ "$TARGET_PORT" =~ ^[0-9]+$ ]] || (( TARGET_PORT < 1 || TARGET_PORT > 65535 )); then
-  err "无效的端口号：$TARGET_PORT"
-  exit 1
-fi
-
-log "将使用端口：$TARGET_PORT"
 
 # ============================================
 # 处理公钥来源
@@ -192,12 +257,12 @@ log "将使用端口：$TARGET_PORT"
 
 AUTH_KEYS_CONTENT=""
 
-if $INTERACTIVE_MODE && [[ -z "$AUTH_KEYS_INPUT" ]]; then
+if $INTERACTIVE_MODE && [[ ${#KEY_SOURCES[@]} -eq 0 ]]; then
   # 交互模式：提示用户选择公钥来源方式
   echo
   echo "请选择公钥来源方式："
-  echo "1. HTTPS 链接（可以是 GitHub、Gitee 等）"
-  echo "2. SSH 公钥字符串（ssh-rsa/ssh-ed25519 开头）"
+  echo "1. HTTPS 链接（可以是 GitHub、Gitee、sshid.io 等）"
+  echo "2. SSH 公钥字符串（ssh-/ecdsa-/sk- 开头）"
   echo "3. 多个来源（逐一输入，输入空行结束）"
 
   read -p "请选择 (1/2/3): " KEY_SOURCE_CHOICE
@@ -210,25 +275,16 @@ if $INTERACTIVE_MODE && [[ -z "$AUTH_KEYS_INPUT" ]]; then
         err "URL 不能为空"
         exit 1
       fi
-      log "正在从 $KEY_URL 获取公钥..."
-      AUTH_KEYS_CONTENT="$(curl -fsSL "$KEY_URL" | tr -d '\r')"
+      KEY_SOURCES+=("$KEY_URL")
       ;;
     2)
       # SSH 公钥字符串
-      read -p "请输入 SSH 公钥 (ssh-rsa/ssh-ed25519/...): " SSH_KEY_STRING
+      read -p "请输入 SSH 公钥 (ssh-/ecdsa-/sk-...): " SSH_KEY_STRING
       if [[ -z "$SSH_KEY_STRING" ]]; then
         err "公钥不能为空"
         exit 1
       fi
-      
-      # 验证格式（以 ssh- 开头）
-      if [[ "$SSH_KEY_STRING" =~ ^ssh- ]]; then
-        AUTH_KEYS_CONTENT="$SSH_KEY_STRING"
-        log "已读取 SSH 公钥"
-      else
-        err "无效的 SSH 公钥格式（必须以 ssh- 开头）"
-        exit 1
-      fi
+      KEY_SOURCES+=("$SSH_KEY_STRING")
       ;;
     3)
       # 多个来源
@@ -239,24 +295,12 @@ if $INTERACTIVE_MODE && [[ -z "$AUTH_KEYS_INPUT" ]]; then
         if [[ -z "$KEY_INPUT" ]]; then
           break
         fi
-        
-        # 检测来源类型
-        if [[ "$KEY_INPUT" =~ ^https?:// ]]; then
-          # 扩展 HTTPS 链接
-          log "正在从链接获取：$KEY_INPUT"
-          FETCHED_KEYS="$(curl -fsSL "$KEY_INPUT" | tr -d '\r')"
-          AUTH_KEYS_CONTENT+="$FETCHED_KEYS"$'\n'
-        elif [[ "$KEY_INPUT" =~ ^ssh- ]]; then
-          # 直接使用 SSH 公钥
-          AUTH_KEYS_CONTENT+="$KEY_INPUT"$'\n'
+        # 只接受链接或公钥，其余跳过，避免误输入写进 authorized_keys
+        if [[ "$KEY_INPUT" =~ ^https?:// || "$KEY_INPUT" =~ ^(ssh-|ecdsa-|sk-) ]]; then
+          KEY_SOURCES+=("$KEY_INPUT")
         else
           warn "跳过无效内容：$KEY_INPUT"
         fi
-      done
-      
-      # 去除末尾空行：用 while 循環去尾
-      while [[ "$AUTH_KEYS_CONTENT" == *$'\n' ]]; do
-        AUTH_KEYS_CONTENT="${AUTH_KEYS_CONTENT%$'\n'}"
       done
       ;;
     *)
@@ -265,39 +309,38 @@ if $INTERACTIVE_MODE && [[ -z "$AUTH_KEYS_INPUT" ]]; then
       ;;
   esac
 
-elif [[ -z "$AUTH_KEYS_INPUT" ]]; then
-  # 参数模式但未提供公钥
-  err "参数模式下必须使用 --key 指定公钥"
-  exit 1
-else
-  # 参数模式：自动检测公钥来源
-  log "处理公钥参数..."
-  
-  # 检测来源类型
-  if [[ "$AUTH_KEYS_INPUT" =~ ^https?:// ]]; then
-    # HTTPS 链接
-    log "正在从 $AUTH_KEYS_INPUT 获取公钥..."
-    AUTH_KEYS_CONTENT="$(curl -fsSL "$AUTH_KEYS_INPUT" | tr -d '\r')"
-  elif [[ "$AUTH_KEYS_INPUT" =~ ^ssh- ]]; then
-    # SSH 公钥字符串
-    AUTH_KEYS_CONTENT="$AUTH_KEYS_INPUT"
-    log "已读取 SSH 公钥"
-  else
-    err "无法识别的公钥格式：必须以 ssh- 开头或 https:// 开头的 URL"
-    exit 1
-  fi
 fi
 
-# 验证是否获取到公钥
+if [[ ${#KEY_SOURCES[@]} -eq 0 ]]; then
+  err "必须使用 --key 指定至少一个公钥来源"
+  exit 1
+fi
+
+# 逐个来源累加；URL 走 curl，其余按公钥字符串处理
+for src in "${KEY_SOURCES[@]}"; do
+  if [[ "$src" =~ ^https?:// ]]; then
+    log "正在从 $src 获取公钥..."
+  else
+    log "已读取 SSH 公钥参数"
+  fi
+  if ! fetched="$(fetch_keys "$src")"; then
+    err "获取公钥失败：$src"
+    exit 1
+  fi
+  AUTH_KEYS_CONTENT+="${fetched}"$'\n'
+done
+
+AUTH_KEYS_CONTENT="$(normalize_keys "$AUTH_KEYS_CONTENT")"
+
 if [[ -z "$AUTH_KEYS_CONTENT" ]]; then
   err "没有获取到有效的公钥"
   exit 1
 fi
 
-# 校验公钥内容：每行只能是 SSH 公钥，且必须能被 ssh-keygen 解析
-# URL 模式下，curl 回来不是公钥也会被这里挡下（例如 404 页、劫持响应）
+# 逐行交给 ssh-keygen 解析，覆盖 ssh-/ecdsa-/sk- 全系列
+# URL 返回 404 页或 HTML 时会在逐行校验阶段被挡下
 if ! validate_authorized_keys "$AUTH_KEYS_CONTENT"; then
-  err "公钥内容无效：未通过格式校验。每行必须为以 ssh- 开头的合法 SSH 公钥。"
+  err "公钥内容无效：未通过格式校验。每行必须为可解析的 SSH 公钥（ssh-、ecdsa-、sk- 等）。"
   exit 1
 fi
 
@@ -306,11 +349,19 @@ log "已成功读取公钥内容"
 # ============================================
 # 确认执行
 # ============================================
+if $APPEND_MODE; then KEY_MODE="追加（保留现有）"; else KEY_MODE="覆写"; fi
+if $KEYS_ONLY; then RUN_MODE="仅公钥"; else RUN_MODE="完整加固"; fi
+if $HARDEN; then HARDEN_MODE="开"; else HARDEN_MODE="关"; fi
 echo
 echo "========== 执行摘要 =========="
-echo "SSH 端口: $TARGET_PORT"
+echo "运行模式: $RUN_MODE"
+if ! $KEYS_ONLY; then
+  echo "SSH 端口: ${TARGET_PORT:-保持现有（$CURRENT_PORT）}"
+  echo "额外加固: $HARDEN_MODE"
+  echo "备份文件: ${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
+fi
+echo "公钥模式: $KEY_MODE"
 echo "公钥行数: $(echo "$AUTH_KEYS_CONTENT" | wc -l)"
-echo "备份文件: ${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
 echo "=============================="
 echo
 
@@ -329,35 +380,86 @@ fi
 # 执行配置修改
 # ============================================
 
-# 先备份配置
-cp -a "$SSHD_CONFIG" "${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
-log "已创建备份：${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
+if ! $KEYS_ONLY; then
+  # 先备份配置
+  cp -a "$SSHD_CONFIG" "${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
+  log "已创建备份：${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}"
 
-# 辅助函数：确保配置存在
-ensure_kv() {
-  local key="$1"
-  local value="$2"
-  sed -ri "s/^[[:space:]]*${key}[[:space:]].*$/# &/I" "$SSHD_CONFIG"
-  printf "%s %s\n" "$key" "$value" >> "$SSHD_CONFIG"
-}
+  # 有 Include sshd_config.d 时写 drop-in（first-wins，00- 最先载入）；
+  # 否则在主档第一个 Match 之前插入标记块
+  use_dropin() {
+    [[ -d "$DROPIN_DIR" ]] && grep -qiE "^[[:space:]]*Include[[:space:]]+.*sshd_config\.d" "$SSHD_CONFIG"
+  }
 
-# 修改端口
-if [[ "$CURRENT_PORT" != "$TARGET_PORT" ]]; then
-  ensure_kv "Port" "$TARGET_PORT"
-  log "已设置端口为 $TARGET_PORT"
-else
-  log "端口已是 $TARGET_PORT"
+  # Port 允许重复出现，旧行必须注掉，否则会同时监听多个端口
+  comment_global_ports() {
+    sed -ri 's/^[[:space:]]*Port[[:space:]].*/# &/I' "$SSHD_CONFIG"
+  }
+
+  write_inline_block() {
+    local config="$1"
+    local block="$2"
+    local first_match
+    local tmp
+    sed -i "/^${INLINE_BEGIN}$/,/^${INLINE_END}$/d" "$config"
+    first_match="$(grep -niE '^[[:space:]]*Match[[:space:]]' "$config" | head -n1 | cut -d: -f1 || true)"
+    tmp="$(mktemp)"
+    if [[ -n "$first_match" ]]; then
+      head -n $((first_match - 1)) "$config" > "$tmp"
+      printf '%s\n' "$block" >> "$tmp"
+      tail -n +"$first_match" "$config" >> "$tmp"
+    else
+      cat "$config" > "$tmp"
+      printf '%s\n' "$block" >> "$tmp"
+    fi
+    cat "$tmp" > "$config"
+    rm -f "$tmp"
+  }
+
+  build_block() {
+    printf '%s\n' "$INLINE_BEGIN"
+    if [[ -n "$TARGET_PORT" ]]; then
+      printf 'Port %s\n' "$TARGET_PORT"
+    fi
+    printf 'PubkeyAuthentication yes\n'
+    printf 'PasswordAuthentication no\n'
+    printf 'KbdInteractiveAuthentication no\n'
+    grep -qiE '^[[:space:]]*UsePAM[[:space:]]' "$SSHD_CONFIG" || printf 'UsePAM yes\n'
+    grep -qiE '^[[:space:]]*AuthorizedKeysFile[[:space:]]' "$SSHD_CONFIG" || printf 'AuthorizedKeysFile .ssh/authorized_keys\n'
+    if $HARDEN; then
+      printf 'PermitRootLogin prohibit-password\n'
+      printf 'MaxAuthTries 3\n'
+      printf 'LoginGraceTime 30\n'
+      printf 'PermitEmptyPasswords no\n'
+      printf 'X11Forwarding no\n'
+      printf 'ClientAliveInterval 300\n'
+      printf 'ClientAliveCountMax 2\n'
+    fi
+    printf '%s\n' "$INLINE_END"
+  }
+
+  SSHD_BLOCK="$(build_block)"
+
+  if [[ -n "$TARGET_PORT" ]]; then
+    comment_global_ports
+  fi
+
+  if use_dropin; then
+    if [[ -f "$DROPIN_FILE" ]]; then
+      cp -a "$DROPIN_FILE" "$DROPIN_BAK"
+      log "已备份 drop-in：$DROPIN_BAK"
+    fi
+    printf '%s\n' "$SSHD_BLOCK" > "$DROPIN_FILE"
+    chmod 644 "$DROPIN_FILE"
+    if command_exists restorecon; then
+      restorecon "$DROPIN_FILE" 2>/dev/null || true
+    fi
+    log "已写入 drop-in：$DROPIN_FILE"
+  else
+    write_inline_block "$SSHD_CONFIG" "$SSHD_BLOCK"
+    log "已插入配置块：$SSHD_CONFIG（第一个 Match 之前）"
+  fi
 fi
-
-# 应用安全配置
-ensure_kv "PubkeyAuthentication" "yes"
-ensure_kv "PasswordAuthentication" "no"
-ensure_kv "KbdInteractiveAuthentication" "no"
-ensure_kv "ChallengeResponseAuthentication" "no"
-
-# 保持 PAM 可用
-grep -qiE '^UsePAM[[:space:]]+yes' "$SSHD_CONFIG" || ensure_kv "UsePAM" "yes"
-grep -qiE '^AuthorizedKeysFile[[:space:]]' "$SSHD_CONFIG" || ensure_kv "AuthorizedKeysFile" ".ssh/authorized_keys"
 
 # 确定目标用户和主目录
 if [[ -n "$TARGET_USER_OVERRIDE" ]]; then
@@ -393,12 +495,35 @@ if [[ -f "$AUTH_KEYS" ]]; then
   log "已创建 authorized_keys 备份：$AUTH_KEYS_BAK"
 fi
 
-# 写入公钥
+# 写入公钥：默认覆写；追加模式保留现有内容，仅补入尚未出现的行
+write_authorized_keys() {
+  local target="$1"
+  local content="$2"
+  local keyline
+  if $APPEND_MODE; then
+    [[ -f "$target" ]] || : > "$target"
+    while IFS= read -r keyline; do
+      [[ -z "${keyline//[[:space:]]/}" ]] && continue
+      grep -Fqx -- "$keyline" "$target" || printf '%s\n' "$keyline" >> "$target"
+    done <<< "$content"
+    log "已追加公钥（保留原有内容）：$target"
+  else
+    printf "%s\n" "$content" > "$target"
+    log "已覆写 authorized_keys：$target"
+  fi
+}
+
 install -d -m 700 "$SSH_DIR"
-printf "%s\n" "$AUTH_KEYS_CONTENT" > "$AUTH_KEYS"
+write_authorized_keys "$AUTH_KEYS" "$AUTH_KEYS_CONTENT"
 chmod 600 "$AUTH_KEYS"
-chown -R "$TARGET_USER:$TARGET_USER" "$SSH_DIR"
-log "已设置 authorized_keys：$AUTH_KEYS"
+chown "$TARGET_USER:" "$SSH_DIR" "$AUTH_KEYS"
+
+if $KEYS_ONLY; then
+  echo
+  log "========== 完成（仅更新公钥）=========="
+  log "authorized_keys：$AUTH_KEYS"
+  exit 0
+fi
 
 # ============================================
 # 防火墙配置
@@ -427,9 +552,11 @@ open_firewall_port() {
   fi
 }
 
-open_firewall_port "$TARGET_PORT"
-if [[ "$CURRENT_PORT" != "$TARGET_PORT" ]]; then
-  open_firewall_port "$CURRENT_PORT"
+if [[ -n "$TARGET_PORT" ]]; then
+  open_firewall_port "$TARGET_PORT"
+  if [[ "$CURRENT_PORT" != "$TARGET_PORT" ]]; then
+    open_firewall_port "$CURRENT_PORT"
+  fi
 fi
 
 # ============================================
@@ -455,9 +582,11 @@ handle_selinux() {
   fi
 }
 
-handle_selinux "$TARGET_PORT"
-if [[ "$CURRENT_PORT" != "$TARGET_PORT" ]]; then
-  handle_selinux "$CURRENT_PORT"
+if [[ -n "$TARGET_PORT" ]]; then
+  handle_selinux "$TARGET_PORT"
+  if [[ "$CURRENT_PORT" != "$TARGET_PORT" ]]; then
+    handle_selinux "$CURRENT_PORT"
+  fi
 fi
 
 # ============================================
@@ -468,6 +597,13 @@ if command_exists sshd; then
   if ! sshd -t -f "$SSHD_CONFIG"; then
     err "sshd 配置校验失败，正在完整回滚。"
     cp -a "${SSHD_CONFIG}.bak.${BACKUP_SUFFIX}" "$SSHD_CONFIG"
+    if use_dropin; then
+      if [[ -f "$DROPIN_BAK" ]]; then
+        cp -a "$DROPIN_BAK" "$DROPIN_FILE"
+      else
+        rm -f "$DROPIN_FILE"
+      fi
+    fi
     # authorized_keys 若曾有旧值则还原；若原先不存在则删除新文件
     if [[ -f "$AUTH_KEYS_BAK" ]]; then
       cp -a "$AUTH_KEYS_BAK" "$AUTH_KEYS"
@@ -484,14 +620,72 @@ fi
 
 # 重载或重启 SSH 服务
 if command_exists systemctl; then
-  systemctl reload "$SSH_SERVICE" 2>/dev/null || systemctl restart "$SSH_SERVICE"
+  if ! { systemctl reload "$SSH_SERVICE" 2>/dev/null || systemctl restart "$SSH_SERVICE"; }; then
+    err "SSH 服务重载失败，请立即检查：systemctl status $SSH_SERVICE"
+    exit 1
+  fi
 elif command_exists service; then
-  service "$SSH_SERVICE" reload 2>/dev/null || service "$SSH_SERVICE" restart
+  if ! { service "$SSH_SERVICE" reload 2>/dev/null || service "$SSH_SERVICE" restart; }; then
+    err "SSH 服务重载失败，请立即检查服务状态。"
+    exit 1
+  fi
 fi
 log "SSH 服务已重载/重启。"
 
+# 核对 sshd 解析后的生效值，而不只是语法
+verify_effective() {
+  local out
+  local rc=0
+  if ! command_exists sshd; then
+    warn "未找到 sshd，跳过生效值校验。"
+    return 0
+  fi
+  if ! out="$(sshd -T 2>/dev/null)"; then
+    warn "sshd -T 失败，跳过生效值校验。"
+    return 0
+  fi
+  check_eff() {
+    local key="$1"
+    local want="$2"
+    local got
+    got="$(printf '%s\n' "$out" | awk -v k="$key" '$1==k { print $2; exit }')"
+    if [[ -z "$got" ]]; then
+      warn "生效值缺失：$key（当前版本可能不支持）"
+      return 0
+    fi
+    if [[ "$got" == "$want" ]]; then
+      log "生效值：$key $got"
+    else
+      warn "生效值不符：$key=$got（期望 $want）"
+      rc=1
+    fi
+  }
+  check_eff passwordauthentication no
+  check_eff pubkeyauthentication yes
+  check_eff kbdinteractiveauthentication no
+  if [[ -n "$TARGET_PORT" ]]; then
+    check_eff port "$TARGET_PORT"
+  fi
+  if $HARDEN; then
+    local prl
+    prl="$(printf '%s\n' "$out" | awk '$1=="permitrootlogin" { print $2; exit }')"
+    if [[ "$prl" == "prohibit-password" || "$prl" == "without-password" ]]; then
+      log "生效值：permitrootlogin $prl"
+    else
+      warn "生效值不符：permitrootlogin=$prl（期望 prohibit-password）"
+      rc=1
+    fi
+    check_eff maxauthtries 3
+  fi
+  return "$rc"
+}
+
+if ! verify_effective; then
+  warn "部分配置未按预期生效，请检查 $SSHD_CONFIG 与 ${DROPIN_DIR}/*.conf"
+fi
+
 # 检查端口监听
-if command_exists ss; then
+if [[ -n "$TARGET_PORT" ]] && command_exists ss; then
   sleep 1
   if ss -ltn | awk '{print $4}' | grep -q ":${TARGET_PORT}\$"; then
     log "检测到 ${TARGET_PORT}/tcp 正在监听。"
